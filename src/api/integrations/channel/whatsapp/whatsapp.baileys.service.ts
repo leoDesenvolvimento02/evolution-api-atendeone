@@ -153,6 +153,7 @@ import { PassThrough, Readable } from 'stream';
 import { v4 } from 'uuid';
 
 import { BaileysMessageProcessor } from './baileysMessage.processor';
+import { shouldHandleSocketClose, SocketRestartError } from './helpers/socketRestart.helper';
 import { useVoiceCallsBaileys } from './voiceCalls/useVoiceCallsBaileys';
 
 export interface ExtendedIMessageKey extends proto.IMessageKey {
@@ -251,6 +252,7 @@ export class BaileysStartupService extends ChannelStartupService {
   private endSession = false;
   private logBaileys = this.configService.get<Log>('LOG').BAILEYS;
   private eventProcessingQueue: Promise<void> = Promise.resolve();
+  private restartPromise?: Promise<WASocket>;
 
   // Cache TTL constants (in seconds)
   private readonly MESSAGE_CACHE_TTL_SECONDS = 5 * 60; // 5 minutes - avoid duplicate message processing
@@ -332,6 +334,11 @@ export class BaileysStartupService extends ChannelStartupService {
   }
 
   private async connectionUpdate({ qr, connection, lastDisconnect }: Partial<ConnectionState>) {
+    // O close do socket antigo (reinício intencional) pode chegar depois que o novo abriu.
+    if (connection === 'close' && !shouldHandleSocketClose(lastDisconnect?.error)) {
+      return;
+    }
+
     if (qr) {
       if (this.instance.qrcode.count === this.configService.get<QrCode>('QRCODE').LIMIT) {
         this.sendDataWebhook(Events.QRCODE_UPDATED, {
@@ -374,7 +381,14 @@ export class BaileysStartupService extends ChannelStartupService {
 
       if (this.phoneNumber) {
         await delay(1000);
-        this.instance.qrcode.pairingCode = await this.client.requestPairingCode(this.phoneNumber);
+        // Baileys 7.2: requestPairingCode espera o WhatsApp aceitar e lança erro quando
+        // ele recusa (ex.: rate-overlimit). Sem o catch, o QR Code também não seria emitido.
+        try {
+          this.instance.qrcode.pairingCode = await this.client.requestPairingCode(this.phoneNumber);
+        } catch (error) {
+          this.logger.error(['Pairing code request failed', error?.message || error]);
+          this.instance.qrcode.pairingCode = null;
+        }
       } else {
         this.instance.qrcode.pairingCode = null;
       }
@@ -523,6 +537,43 @@ export class BaileysStartupService extends ChannelStartupService {
     }
   }
 
+  /**
+   * getMessage entregue ao socket do Baileys (retry receipts, segredos de enquetes e
+   * edições de mensagens anteriores à atualização). Desde o Baileys 7.0.2/7.2.0 ele
+   * precisa devolver a mensagem só quando o fromMe guardado bate com o da chave, e
+   * undefined quando não encontra (devolver uma mensagem vazia faria o Baileys
+   * reenviar uma mensagem em branco num retry).
+   */
+  private async getMessageForSocket(key: proto.IMessageKey): Promise<proto.IMessage | undefined> {
+    if (!key?.id) return undefined;
+    try {
+      const rows = (await this.prismaRepository.$queryRaw`
+        SELECT "key", "message" FROM "Message"
+        WHERE "instanceId" = ${this.instanceId}
+        AND "key"->>'id' = ${key.id}
+      `) as proto.IWebMessageInfo[];
+
+      const wantFromMe = !!key.fromMe;
+      const found = rows.find((row) => !!row.key?.fromMe === wantFromMe);
+      const message = found?.message;
+      if (!message) return undefined;
+
+      // Segredos guardados em base64 no JSON precisam voltar como bytes
+      const secret = message.messageContextInfo?.messageSecret as unknown;
+      if (typeof secret === 'string') {
+        return {
+          ...message,
+          messageContextInfo: { ...message.messageContextInfo, messageSecret: Buffer.from(secret, 'base64') },
+        };
+      }
+
+      return message;
+    } catch (error) {
+      this.logger.error(['getMessageForSocket failed', error?.message || error]);
+      return undefined;
+    }
+  }
+
   private async getMessage(key: proto.IMessageKey, full = false) {
     try {
       // Use raw SQL to avoid JSON path issues
@@ -649,7 +700,7 @@ export class BaileysStartupService extends ChannelStartupService {
       },
       msgRetryCounterCache: this.msgRetryCounterCache,
       generateHighQualityLinkPreview: true,
-      getMessage: async (key) => (await this.getMessage(key)) as Promise<proto.IMessage>,
+      getMessage: async (key) => await this.getMessageForSocket(key),
       ...browserOptions,
       markOnlineOnConnect: this.localSettings.alwaysOnline,
       retryRequestDelayMs: 350,
@@ -739,6 +790,29 @@ export class BaileysStartupService extends ChannelStartupService {
     } catch (error) {
       this.logger.error(error);
       throw new InternalServerErrorException(error?.toString());
+    }
+  }
+
+  /**
+   * Reinicia a conexão abrindo exatamente um socket novo (port de evolution-api#2830).
+   * Chamadas sobrepostas compartilham a mesma operação.
+   */
+  public async restartConnection(): Promise<WASocket> {
+    if (this.restartPromise) {
+      return this.restartPromise;
+    }
+
+    this.stateConnection = { state: 'connecting', statusReason: 200 };
+    try {
+      this.restartPromise = Promise.resolve(this.client?.end(new SocketRestartError('restart'))).then(() =>
+        this.connectToWhatsapp(this.phoneNumber),
+      );
+      return await this.restartPromise;
+    } catch (error) {
+      this.stateConnection = { state: 'close' };
+      throw error;
+    } finally {
+      this.restartPromise = undefined;
     }
   }
 

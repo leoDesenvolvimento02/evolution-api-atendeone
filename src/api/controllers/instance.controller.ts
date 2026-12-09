@@ -369,9 +369,16 @@ export class InstanceController {
         };
       }
 
-      // Fallback for Baileys (uses different mechanism)
       if (state === 'open' || state === 'connecting') {
         if (this.configService.get<Chatwoot>('CHATWOOT').ENABLED) instance.clearCacheChatwoot();
+
+        // Baileys: um único socket novo (port de evolution-api#2830). O caminho antigo
+        // abaixo fechava o ws e também reconectava pelo connection.update, abrindo dois.
+        if (typeof instance.restartConnection === 'function') {
+          await instance.restartConnection();
+          await new Promise((r) => setTimeout(r, 2000));
+          return instance.qrCode;
+        }
 
         instance.client?.ws?.close();
         instance.client?.end(new Error('restart'));
